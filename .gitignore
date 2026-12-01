@@ -1,0 +1,12 @@
+# personal data (older versions stored it next to the script)
+li_config.json
+li_config.tmp
+applied_jobs.csv
+li_profile/
+li_debug/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
