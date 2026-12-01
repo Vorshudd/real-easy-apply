@@ -114,44 +114,63 @@ QUESTION_JS = r"""
 }
 """
 
-# Radio / checkbox groups inside the dialog: question, options, required, what is checked
+# Radio / checkbox groups inside the dialog: question, options, required, multi, suspicious
 GROUPS_JS = r"""
 (root, type) => {
   const ERR = /^(this field is required|please (enter|select|make|provide)\b|.*\bis required\.?$)/i;
   const clean = t => (t || '').split('\n').map(s => s.trim()).filter(Boolean);
   const textOf = el => clean(el && el.innerText).filter(l => !ERR.test(l));
   const sel = `input[type="${type}"]`;
+  const OTHER = 'input:not([type=checkbox]):not([type=radio]):not([type=hidden]), select, textarea, ' +
+                (type === 'checkbox' ? 'input[type=radio]' : 'input[type=checkbox]');
+  const labelCache = new Map();
   const labelOf = inp => {
+    if (labelCache.has(inp)) return labelCache.get(inp);
     const r = inp.getRootNode();
+    let res = '';
     const l = inp.id && r.querySelector(`label[for="${CSS.escape(inp.id)}"]`);
-    if (l && textOf(l).length) return textOf(l)[0];
     const w = inp.closest('label');
-    if (w && textOf(w).length) return textOf(w)[0];
     const lb = inp.getAttribute('aria-labelledby');
-    if (lb) {
-      const t = clean(lb.split(' ').map(id => (r.getElementById(id) || {}).innerText || '').join('\n'));
-      if (t.length) return t[0];
+    if (l && textOf(l).length) res = textOf(l)[0];
+    else if (w && textOf(w).length) res = textOf(w)[0];
+    else if (lb) res = clean(lb.split(' ').map(id => (r.getElementById(id) || {}).innerText || '').join('\n'))[0] || '';
+    if (!res) {  // smallest ancestor with text that contains no other input of this type
+      let a = inp.parentElement;
+      for (let k = 0; a && k < 5 && !res; k++, a = a.parentElement) {
+        if (a.querySelectorAll(sel).length > 1) break;
+        res = textOf(a)[0] || '';
+      }
     }
-    // smallest ancestor with text that contains no other input of this type
-    let a = inp.parentElement;
-    for (let k = 0; a && k < 5; k++, a = a.parentElement) {
-      if (a.querySelectorAll(sel).length > 1) break;
-      if (textOf(a).length) return textOf(a)[0];
+    res = res || inp.getAttribute('aria-label') || '';
+    labelCache.set(inp, res);
+    return res;
+  };
+  // Question block of an input: the first ancestor that has text other than option labels.
+  // Stops before a block that also holds other kinds of fields (that would be the whole form).
+  const containerOf = inp => {
+    let a = inp.parentElement, last = inp.parentElement;
+    for (let k = 0; a && k < 12; k++, a = a.parentElement) {
+      if (a.querySelector(OTHER)) return last;
+      const labs = new Set(Array.from(a.querySelectorAll(sel)).map(labelOf));
+      if (textOf(a).some(l => !labs.has(l))) return a;
+      last = a;
+      if (a === root) break;
     }
-    return inp.getAttribute('aria-label') || '';
+    return last;
   };
   const inputs = Array.from(root.querySelectorAll(sel));
+  const allLabels = new Set(inputs.map(labelOf));
   const groups = new Map();
   inputs.forEach((inp, i) => {
-    const key = inp.name ? 'n:' + inp.name : (inp.closest('fieldset,[role=radiogroup],[role=group]') || inp);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push({i, inp, label: labelOf(inp), checked: inp.checked});
+    const fs = inp.closest('fieldset,[role=radiogroup],[role=group]');
+    const key = (type === 'radio' && inp.name) ? 'n:' + inp.name : (fs || containerOf(inp));
+    if (!groups.has(key)) groups.set(key, {container: typeof key === 'string' ? null : key, opts: []});
+    groups.get(key).opts.push({i, inp, label: labelOf(inp), checked: inp.checked});
   });
   const out = [];
-  for (const opts of groups.values()) {
+  for (const {container, opts} of groups.values()) {
     const first = opts[0].inp;
     const labels = new Set(opts.map(o => o.label));
-    // smallest container holding all options of the group
     let box = first.parentElement;
     while (box && !opts.every(o => box.contains(o.inp))) box = box.parentElement;
     let question = '';
@@ -165,20 +184,28 @@ GROUPS_JS = r"""
                  .map(id => (r.getElementById(id) || {}).innerText || '').join('\n'))[0] || '';
     }
     if (!question && grp && grp.getAttribute('aria-label')) question = grp.getAttribute('aria-label');
-    if (!question && box && opts.length > 1) question = textOf(box).filter(l => !labels.has(l))[0] || '';
+    for (const el of [container, box]) {
+      if (!question && el) question = textOf(el).filter(l => !labels.has(l))[0] || '';
+    }
+    // a lone checkbox with nothing but its own label ("I agree to ... *")
+    if (!question && opts.length === 1 && type === 'checkbox') question = opts[0].label;
     // otherwise: nearest text ABOVE the group
-    let child = box || first, a = child.parentElement;
+    let child = container || box || first, a = child.parentElement;
     for (let k = 0; !question && a && k < 6; k++, child = a, a = a.parentElement) {
       for (let prev = child.previousElementSibling; prev && !question; prev = prev.previousElementSibling) {
         const ls = textOf(prev).filter(l => !labels.has(l));
         if (ls.length) question = ls[ls.length - 1];
       }
     }
-    const near = clean(((box || first).parentElement || {}).innerText);
+    const near = clean(((container || box || first).parentElement || {}).innerText)
+                 .concat(clean((container || {}).innerText));
     const required = opts.some(o => o.inp.required || o.inp.getAttribute('aria-required') === 'true')
                      || /\*\s*$/.test(question) || near.some(l => ERR.test(l));
-    out.push({question, required, checked: opts.some(o => o.checked),
-              options: opts.map(o => ({i: o.i, label: o.label}))});
+    // question text equal to an option of ANOTHER group = the form was not understood
+    const suspicious = !question || (allLabels.has(question) && !labels.has(question));
+    out.push({question, required, suspicious, multi: type === 'checkbox' && opts.length > 1,
+              checked: opts.some(o => o.checked),
+              options: opts.map(o => ({i: o.i, label: o.label, checked: o.checked}))});
   }
   return out;
 }
@@ -338,6 +365,7 @@ class Bot:
         self.stop = stop_event
         self.page = None
         self.force_required = False  # True after the form showed "required" errors
+        self.manual_done = set()     # questions already handed to the user in this application
 
     # --- talking to the window ---
     def log(self, msg):
@@ -375,6 +403,22 @@ class Bot:
 
     def answer_for(self, question):
         return self.match(question)[1]
+
+    def choose_many(self, job, q, names, required):
+        """Several options for a checkbox question. Saved answer format: 'A; B; C'."""
+        key, ans = self.match(q)
+        saved = [match_option(a.strip(), names) for a in (ans or "").split(";") if a.strip()]
+        saved = [x for x in saved if x]
+        if saved and not self.cfg.get("ask_choices", True):
+            return saved
+        if not saved and self.skip_optional(required, q):
+            return []
+        res = self.ask("question", {"job": job, "question": q, "options": names, "multi": True,
+                                    "suggested": saved, "key": key})
+        if res is None:
+            raise SkipJob
+        picked = [match_option(x.strip(), names) for x in res.split(";") if x.strip()]
+        return [x for x in picked if x]
 
     def choose(self, job, q, names, required):
         """Picks an option for a radio/dropdown question. Returns the option text or None (= leave empty)."""
@@ -474,21 +518,35 @@ class Bot:
             s.select_option(value=value)
             self.pause(0.3, 0.8)
 
-        # Radio buttons and required checkboxes (with or without <fieldset>)
+        # Radio buttons and checkboxes (single choice, multi choice, consent boxes)
         for input_type in ("radio", "checkbox"):
             for g in modal.evaluate(GROUPS_JS, input_type):
                 if g["checked"]:
-                    continue  # already selected - keep it
-                if input_type == "checkbox" and not g["required"]:
+                    continue  # something already selected - keep it
+                if input_type == "checkbox" and not g["required"] and not self.force_required:
                     continue  # optional checkbox - leave as is
                 q = clean_label(g["question"])
                 names = [o["label"] for o in g["options"] if o["label"]]
-                choice = self.choose(job, q, names, g["required"])
-                if choice is None:
+                if g["suspicious"]:
+                    # the question could not be recognised - never guess, let the user do it
+                    sig = "|".join(names[:3])
+                    if sig not in self.manual_done:
+                        self.manual_done.add(sig)
+                        if not self.ask("manual", {"job": job, "reason":
+                                        "Could not recognise a question with options: "
+                                        + ", ".join(names[:5]) + ("..." if len(names) > 5 else "")
+                                        + "\nPlease answer it in the browser."}):
+                            raise SkipJob
                     continue
-                idx = next(o["i"] for o in g["options"] if o["label"] == choice)
-                self.click_choice(modal, input_type, idx)
-                self.pause(0.3, 0.8)
+                if g["multi"]:
+                    chosen = self.choose_many(job, q, names, g["required"])
+                else:
+                    one = self.choose(job, q, names, g["required"])
+                    chosen = [one] if one else []
+                for choice in chosen:
+                    idx = next(o["i"] for o in g["options"] if o["label"] == choice)
+                    self.click_choice(modal, input_type, idx)
+                    self.pause(0.2, 0.5)
 
     ERROR_TEXT = re.compile(r"^\s*(This field is required|Please (enter|select|make|provide)\b|.*\bis required\.?\s*$)", re.I)
 
@@ -537,6 +595,7 @@ class Bot:
         p = self.page
         modal = self.find_modal()
         self.force_required = False
+        self.manual_done = set()
         stuck = 0
 
         for _ in range(15):
@@ -1167,17 +1226,34 @@ class App:
         ttk.Label(win, text=payload["job"], foreground="#555").pack(anchor="w", padx=10, pady=(10, 0))
         ttk.Label(win, text=payload["question"], wraplength=530, font=("", 11, "bold")).pack(anchor="w", padx=10, pady=8)
 
+        multi = payload.get("multi")
+        if multi:
+            win.geometry("560x520")
         v_ans = tk.StringVar()
         if payload.get("suggested"):
             ttk.Label(win, text=f"Saved answer pre-selected (key: '{payload.get('key')}')",
                       foreground="#2a7").pack(anchor="w", padx=10)
-        if payload["options"]:
+        lb = None
+        if multi:
+            ttk.Label(win, text="Click to select one or more (click again to unselect):").pack(anchor="w", padx=10)
+            frm = ttk.Frame(win)
+            lb = tk.Listbox(frm, selectmode="multiple", height=12, exportselection=False)
+            for o in payload["options"]:
+                lb.insert("end", o)
+                if o in (payload.get("suggested") or []):
+                    lb.selection_set("end")
+            sb = ttk.Scrollbar(frm, orient="vertical", command=lb.yview)
+            lb.configure(yscrollcommand=sb.set)
+            lb.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            w = frm
+        elif payload["options"]:
             w = ttk.Combobox(win, textvariable=v_ans, values=payload["options"], state="readonly", width=60)
             v_ans.set(payload.get("suggested") or "")
         else:
             w = ttk.Entry(win, textvariable=v_ans, width=62)
-        w.pack(anchor="w", padx=10)
-        w.focus_set()
+        w.pack(anchor="w", padx=10, fill="x" if multi else None)
+        (lb or w).focus_set()
 
         v_save = tk.BooleanVar(value=True)
         v_key = tk.StringVar(value=payload.get("key") or norm(payload["question"]))
@@ -1188,7 +1264,7 @@ class App:
         done = {"sent": False}
 
         def answer():
-            ans = v_ans.get().strip()
+            ans = "; ".join(lb.get(i) for i in lb.curselection()) if lb is not None else v_ans.get().strip()
             if not ans:
                 return
             if v_save.get() and norm(v_key.get()):
@@ -1216,7 +1292,8 @@ class App:
             win.destroy()
 
         ttk.Button(btns, text="Leave empty", command=leave_empty).pack(side="left")
-        win.bind("<Return>", lambda _: answer())
+        if not multi:
+            win.bind("<Return>", lambda _: answer())
         win.protocol("WM_DELETE_WINDOW", skip)
 
 

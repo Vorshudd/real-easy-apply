@@ -12,6 +12,8 @@ A desktop helper that goes through LinkedIn job search results and fills in **Ea
 - **Saved answers** are matched by part of the question text (case-insensitive). If several keys match, the longest one wins.
 - **Unknown question:** the run pauses and a dialog shows the question with its options. Answer it and optionally save the answer for next time.
 - **Yes/No and dropdown questions** can always be shown to you, with the saved answer pre-selected (on by default).
+- **Multi-choice checkbox questions** (for example, "Geographical mobility preferences"): pick several options in a list. They are saved as `Option A; Option B`.
+- **Never guesses.** If the bot can't tell which question a group of options belongs to, it pauses and asks you to answer in the browser.
 - **Optional questions** (no `*`) with no saved answer are left empty.
 - **Form errors** ("This field is required"): the bot fills every empty field once more. If the error is still there, it pauses so you can fix the form in the browser. It never loops.
 - **Confirm before submitting** (on by default) and a **Dry run** mode that stops at the Submit button.
